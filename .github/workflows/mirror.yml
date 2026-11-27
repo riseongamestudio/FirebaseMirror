@@ -1,0 +1,31 @@
+name: Mirror
+
+on:
+  schedule:
+    # Daily; off the hour's start, when GitHub's load delays or drops runs.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: python3 mirror.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      # GitHub turns off the schedule of a public repo without activity for 60 days; enabling it again restarts that count.
+      - name: Keep the schedule on
+        run: gh workflow enable mirror.yml -R "${{ github.repository }}"
+        env:
+          GH_TOKEN: ${{ github.token }}
