@@ -1,18 +1,19 @@
 """Mirrors Google's Firebase packages for Unity into this repo's releases, for the RiseOn UPM registry.
 
-Every package Google publishes for Unity, from 13.17.0 on, is taken from Google's own UPM tarball, byte for byte. Each
-Firebase version gets a release named after it, holding one "<package name>-<version>.tgz" per package; an asset already
-there is never uploaded again.
+Every package of every Firebase version Google still serves a UPM tarball for is taken from that tarball, byte for byte.
+The versions are those Firebase's Unity release notes and its SDK's GitHub releases name; a version or a package Google
+serves no tarball for is passed over. Each version gets a release named after it, holding one
+"<package name>-<version>.tgz" per package; an asset already there is never uploaded again.
 
     python mirror.py      # needs GH_TOKEN and GITHUB_REPOSITORY, as the workflow sets them
 """
-import json, os, subprocess, tempfile, urllib.error, urllib.request
+import json, os, re, subprocess, tempfile, urllib.error, urllib.request
 
 PACKAGES = [
     "app", "analytics", "app-check", "auth", "crashlytics", "database", "firebaseai", "firestore", "functions",
     "installations", "messaging", "remote-config", "storage",
 ]
-FROM = (13, 17, 0)
+RELEASE_NOTES = "https://firebase.google.com/support/release-notes/unity"
 TARBALL = "https://dl.google.com/games/registry/unity/com.google.firebase.{0}/com.google.firebase.{0}-{1}.tgz"
 
 
@@ -29,7 +30,9 @@ def gh(*args, check=True):
 
 
 def versions():
-    found, page = [], 1
+    # The release notes go back to 1.0.0; the SDK's GitHub releases start at 8.x but may name a version first.
+    found = set(re.findall(r"Version (\d+\.\d+\.\d+)", fetch(RELEASE_NOTES).decode("utf-8", "replace")))
+    page = 1
     while True:
         url = f"https://api.github.com/repos/firebase/firebase-unity-sdk/releases?per_page=100&page={page}"
         releases = json.loads(fetch(url, api=True))
@@ -37,10 +40,9 @@ def versions():
             return sorted(found, key=lambda each: tuple(map(int, each.split("."))))
         for release in releases:
             version = release["tag_name"].lstrip("v")
-            if release["draft"] or release["prerelease"] or not version.replace(".", "").isdigit():
+            if release["draft"] or release["prerelease"] or not re.fullmatch(r"\d+\.\d+\.\d+", version):
                 continue
-            if tuple(map(int, version.split("."))) >= FROM:
-                found.append(version)
+            found.add(version)
         page += 1
 
 
