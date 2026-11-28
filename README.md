@@ -4,7 +4,7 @@ Bản mirror các gói Firebase cho Unity mà Google phát hành, để registry
 
 - Gồm 13 gói: app, analytics, app-check, auth, crashlytics, database, firebaseai, firestore, functions, installations, messaging, remote-config, storage. Lấy mọi version Firebase mà Google còn cho tải tarball UPM, theo danh sách version trong release notes Firebase cho Unity và Release trên GitHub của firebase-unity-sdk. Version hay gói nào Google không còn tarball thì bỏ qua.
 - Mỗi version Firebase là một Release mang tên version đó, ví dụ `14.2.0`. Release chứa một file `<tên gói>-<version>.tgz` cho mỗi gói, giữ nguyên từng byte tarball UPM của Google.
-- Workflow `Mirror` chạy mỗi ngày. Muốn có ngay bản Google vừa ra thì chạy tay bằng Actions > Mirror > Run workflow. Registry nhận bản mới ở lượt chạy kế tiếp của nó, tối đa 5 phút sau.
+- Workflow `Mirror` chạy mỗi ngày. Muốn có ngay bản Google vừa ra thì chạy tay bằng Actions > Mirror > Run workflow. Chạy xong, workflow gọi `Index` của repo upm, nên registry có bản mới sau khoảng một phút.
 - File đã lên Release thì không bao giờ bị tải lên lại.
 
 ## Dùng trong project
