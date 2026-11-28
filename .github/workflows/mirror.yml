@@ -17,12 +17,21 @@ concurrency:
 jobs:
   mirror:
     runs-on: ubuntu-latest
+    env:
+      HAS_INDEX_TOKEN: ${{ secrets.UPM_INDEX_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
 
       - run: python3 mirror.py
         env:
           GH_TOKEN: ${{ github.token }}
+
+      # Indexes new releases at once: GitHub runs the Index's schedule only every few hours.
+      - name: Index the releases
+        if: env.HAS_INDEX_TOKEN == 'true'
+        run: gh workflow run index.yml -R riseongamestudio/upm
+        env:
+          GH_TOKEN: ${{ secrets.UPM_INDEX_TOKEN }}
 
       # GitHub turns off the schedule of a public repo without activity for 60 days; enabling it again restarts that count.
       - name: Keep the schedule on
