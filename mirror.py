@@ -24,13 +24,7 @@ HTTP_TIMEOUT = 60
 COMMAND_TIMEOUT = 120
 MAX_RETRY_DELAY = 10
 MAX_DISCOVERED = 20000
-# Firebase includes native binaries larger than the RiseOn source-package limit.
-ARCHIVE_BUDGET = {
-    "MAX_ARCHIVE_BYTES": 256 * 1024 * 1024,
-    "MAX_FILE_BYTES": 256 * 1024 * 1024,
-    "MAX_TOTAL_BYTES": 1024 * 1024 * 1024,
-    "MAX_FILES": 20000,
-}
+
 
 
 class MirrorError(Exception):
@@ -76,8 +70,6 @@ def load_tooling(folder):
     for module in modules:
         if not Path(module.__file__).resolve().is_relative_to(folder / "tools/riseon"):
             raise MirrorError("E_TOOLING_IMPORT", "Imported tooling outside the pinned directory")
-    for key, value in ARCHIVE_BUDGET.items():
-        setattr(modules[0], key, value)
     return modules
 
 
@@ -126,7 +118,6 @@ SDK_REPOSITORY = "firebase/firebase-unity-sdk"
 TERMS = "https://firebase.google.com/terms/"
 TARBALL = "https://dl.google.com/games/registry/unity/{name}/{name}-{version}.tgz"
 MAX_SOURCE_BYTES = 4 * 1024 * 1024
-MAX_ARCHIVE_BYTES = ARCHIVE_BUDGET["MAX_ARCHIVE_BYTES"]
 STABLE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 
 
@@ -200,7 +191,7 @@ def versions(http, github):
     raise MirrorError("E_BUDGET", "Firebase release pagination exceeds budget")
 
 
-def packages(http=None, github=None):
+def packages(http=None, github=None, *, archive_limit):
     http = http or Http()
     github = github or GitHub(SDK_REPOSITORY)
     # Discover completely before the producer can create any releases.
@@ -214,7 +205,7 @@ def packages(http=None, github=None):
             url = TARBALL.format(name=name, version=version)
             yield Package(name, version, f"Firebase {version}",
                 "Google's original Firebase Unity UPM archives. Terms: " + TERMS,
-                lambda url=url: http.get(url, limit=MAX_ARCHIVE_BYTES, optional404=True),
+                lambda url=url: http.get(url, limit=archive_limit, optional404=True),
                 Provenance(url, TERMS, ref=version))
 
 
@@ -530,7 +521,7 @@ def error_info(error):
 
 def run(packages, producer, receipt_path, summary_path, *, require_available=False):
     receipt = {"schemaVersion": 1, "contract": "riseon-mirror/1",
-        "archiveBudget": {key: getattr(producer.config, key) for key in ARCHIVE_BUDGET}, "toolingSha": json.loads(
+        "archiveBudget": {key: getattr(producer.config, key) for key in ("MAX_ARCHIVE_BYTES", "MAX_ARCHIVE_FILE_BYTES", "MAX_ARCHIVE_TOTAL_BYTES", "MAX_FILES")}, "toolingSha": json.loads(
         (ROOT / "tooling-pin.json").read_bytes())["sha"], "indexRequest": "INDEX_NOT_REQUESTED", "mode": producer.mode, "partial": False,
         "summary": {key: 0 for key in ("discovered", "existing", "mirrored", "404", "rejected", "failed")},
         "packages": [], "errors": []}
@@ -631,7 +622,7 @@ def main():
         tooling = load_tooling(args.tooling_dir)
         producer = Producer(tooling, GitHub(os.environ.get("GITHUB_REPOSITORY")), Http())
         producer.mode = "doctor" if args.doctor else "dry-run" if args.dry_run else "publish"
-        return run(packages, producer, args.receipt, args.summary, require_available=True)
+        return run(lambda: packages(archive_limit=tooling[0].MAX_ARCHIVE_BYTES), producer, args.receipt, args.summary, require_available=True)
     except Exception as error:
         receipt = {"schemaVersion": 1, "partial": True, "indexRequest": "INDEX_NOT_REQUESTED",
                    "summary": {"discovered": 0, "existing": 0, "mirrored": 0, "404": 0, "rejected": 0, "failed": 1},

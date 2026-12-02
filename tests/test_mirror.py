@@ -73,7 +73,8 @@ class ContractTests(unittest.TestCase):
         self.assertIn('INDEX_NOT_REQUESTED', self.summary.read_text())
 
     def test_firebase_native_binary_exceeds_riseon_default_but_remains_bounded(self):
-        self.assertEqual(TOOLING[0].MAX_FILE_BYTES, 256 * 1024 * 1024)
+        self.assertEqual(TOOLING[0].MAX_FILE_BYTES, 32 * 1024 * 1024)
+        self.assertEqual(TOOLING[0].MAX_ARCHIVE_FILE_BYTES, 1024 * 1024 * 1024)
         data = archive_bytes(extra={'Plugins/native.so': b'\0' * (33 * 1024 * 1024)})
         item = replace(package(), read=lambda: mirror.ReadResult(data, package().provenance.url, 200),
                        provenance=replace(package().provenance, digest=None))
@@ -188,7 +189,7 @@ class ContractTests(unittest.TestCase):
 
     def test_compressed_file_total_member_budgets(self):
         data = archive_bytes()
-        for key, limit in [('MAX_ARCHIVE_BYTES', len(data)-1), ('MAX_FILE_BYTES', 8), ('MAX_TOTAL_BYTES', 10), ('MAX_FILES', 1)]:
+        for key, limit in [('MAX_ARCHIVE_BYTES', len(data)-1), ('MAX_ARCHIVE_FILE_BYTES', 8), ('MAX_ARCHIVE_TOTAL_BYTES', 10), ('MAX_FILES', 1)]:
             with self.subTest(key=key), patch.object(TOOLING[0], key, limit):
                 self.assert_error('E_ARCHIVE', lambda: self.producer.archive(data, package()))
 
@@ -551,7 +552,7 @@ class FirebaseTests(unittest.TestCase):
         return dict(tag_name=tag, draft=flags.get('draft', False), prerelease=flags.get('prerelease', False))
 
     def inventory(self):
-        return list(self.source.packages(self.http, self.api))
+        return list(self.source.packages(self.http, self.api, archive_limit=TOOLING[0].MAX_ARCHIVE_BYTES))
 
     def test_union_all_versions_and_all_modules(self):
         items = self.inventory()
@@ -581,7 +582,7 @@ class FirebaseTests(unittest.TestCase):
             if url == self.source.RELEASE_NOTES:
                 return mirror.ReadResult(notes, url, 200)
             self.assertTrue(optional404)
-            self.assertEqual(limit, mirror.MAX_ARCHIVE_BYTES)
+            self.assertEqual(limit, TOOLING[0].MAX_ARCHIVE_BYTES)
             filename = url.rsplit('/', 1)[1]
             name, version = filename[:-4].rsplit('-', 1)
             self.assertEqual(url, f'https://dl.google.com/games/registry/unity/{name}/{filename}')
@@ -598,7 +599,7 @@ class FirebaseTests(unittest.TestCase):
         producer = mirror.Producer(TOOLING, github, MemoryHttp(github))
         with tempfile.TemporaryDirectory() as temp:
             receipt_path = Path(temp) / 'receipt.json'
-            code = mirror.run(lambda: self.source.packages(self.http, self.api), producer,
+            code = mirror.run(lambda: self.source.packages(self.http, self.api, archive_limit=TOOLING[0].MAX_ARCHIVE_BYTES), producer,
                               receipt_path, Path(temp) / 'summary.md', require_available=True)
             receipt = json.loads(receipt_path.read_bytes())
         self.assertEqual(code, 0)
@@ -661,7 +662,7 @@ class FirebaseTests(unittest.TestCase):
                 if location == 'notes': self.http.get.side_effect = error
                 else: self.api.api.side_effect = error
                 with patch('sys.stderr', new_callable=io.StringIO):
-                    code = mirror.run(lambda: self.source.packages(self.http, self.api), producer,
+                    code = mirror.run(lambda: self.source.packages(self.http, self.api, archive_limit=TOOLING[0].MAX_ARCHIVE_BYTES), producer,
                                       Path(temp)/'receipt.json', Path(temp)/'summary.md', require_available=True)
                 receipt = json.loads((Path(temp)/'receipt.json').read_bytes())
                 self.assertEqual(code, 1)

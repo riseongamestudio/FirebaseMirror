@@ -74,23 +74,4 @@ Người xử lý lỗi phân biệt các tình trạng sau:
 
 Repo maintainer giữ asset đã phục vụ bất biến. Người vận hành dùng [runbook UPM tại revision đã pin](https://github.com/riseongamestudio/upm/blob/5afd0cf00bbfd6c1ec6ceb7006bcffb82373b5a4/docs/troubleshooting.md) để phối hợp registry maintainer; thay starter cần cho phép riêng theo đúng ID. Mirror không có đường tự sửa asset cũ.
 
-Người vận hành xem `archiveBudget` trong receipt: profile Firebase cho phép tối đa 256 MiB compressed, 256 MiB mỗi file, 1 GiB sau giải nén và 20.000 member. Profile này áp trước khi gọi validator chung vì SDK có binary native lớn; các giới hạn path/type/identity/dependency vẫn được kiểm. Registry maintainer đối chiếu budget consumer Index trước khi triển khai; profile producer không tự đổi cấu hình consumer.
-
-## Registry maintainer và org admin
-
-Workflow yêu cầu chạy `Index` của repo upm khi có upload đã xác minh và có secret tổ chức `UPM_INDEX_TOKEN`. Org admin quản secret có quyền Actions ghi trên upm; token này dùng riêng cho dispatch, quyền publish asset trong FirebaseMirror đến từ `github.token`.
-
-Người vận hành đọc `indexRequest` trong receipt: `INDEX_REQUESTED` chỉ xác nhận gửi yêu cầu, `INDEX_NOT_REQUESTED` là chưa gửi, `INDEX_REQUEST_FAILED` là dispatch lỗi. Thiếu token hoặc dispatch lỗi tạo cảnh báo và giữ summary đúng trạng thái. Khi producer partial nhưng có upload tốt, workflow vẫn có thể yêu cầu Index; trạng thái producer vẫn đỏ.
-
-Registry maintainer chạy Index thủ công hoặc chờ lịch nếu thiếu token, dispatch lỗi hay Release được tạo ngoài workflow. Người dùng chỉ coi đã phục vụ khi Index/Pages và client resolve được xác minh; thời gian sau Mirror không phải SLA. Repo maintainer kiểm lịch trong Actions; workflow đang tắt không tự chạy để bật lại chính nó.
-
-## Người đóng góp
-
-Người sửa đọc [CONTRIBUTING](CONTRIBUTING.md), thêm fixture cho parser/module mới và chạy kiểm offline:
-
-```text
-python -B -m unittest discover -s tests -v
-python -B examples/fixture_adapter.py
-```
-
-Fixture chỉ dùng bộ nhớ và dữ liệu giả, không gọi tài khoản hay mạng. CI `Check mirror contract` chạy suite/fixture trên Windows và Linux, kiểm digest cùng pin trước cài dependency. Người đổi API/tooling ghi hướng nâng cấp trong [CHANGELOG](CHANGELOG.md).
+Người vận hành xem `archiveBudget` trong receipt: producer và Index dùng chung giới hạn archive từ tooling đã pin (384 MiB compressed, 1 GiB mỗi file, 1.280 MiB tar giải nén, 20.000 member). Nguồn số Firebase app 6.16.0 và biên dự phòng nằm trong config UPM. Producer không ghi đè budget source/JSON của validator.
