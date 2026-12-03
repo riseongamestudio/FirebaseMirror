@@ -314,8 +314,11 @@ class GitHubTests(unittest.TestCase):
         return mirror.GitHub('example/Mirror', run=run, sleep=sleep), run, sleep
 
     def test_only_release_http404_means_absent(self):
-        client, run, sleep = self.client([gh_result(404)])
+        client, run, sleep = self.client([gh_result(200, [])])
         self.assertIsNone(client.release('1.0.0'))
+        client, run, sleep = self.client([gh_result(200, []), gh_result(404)])
+        self.assertIsNone(client.release('1.0.0', refresh=True))
+        self.assertEqual(run.call_count, 2)
         for status in (401, 403, 404, 422):
             with self.subTest(status=status):
                 client, run, sleep = self.client([gh_result(status, stderr=f'original HTTP {status}')])
@@ -336,7 +339,7 @@ class GitHubTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][1], 'api')
 
     def test_transient_retries_bounded(self):
-        for status, headers in [(429,{'Retry-After':'0'}),(502,{}),(403,{'X-RateLimit-Remaining':'0'})]:
+        for status, headers in [(502,{}), (503,{})]:
             with self.subTest(status=status):
                 client, run, sleep = self.client([gh_result(status, headers=headers)]*3)
                 with self.assertRaises(mirror.MirrorError) as caught:
@@ -374,13 +377,13 @@ class GitHubTests(unittest.TestCase):
 
     def test_release_paginated_assets(self):
         rows = [{'id': x} for x in range(100)]
-        client, run, sleep = self.client([gh_result(200,{'id':1,'tag_name':'1.0.0','draft':False}),
+        client, run, sleep = self.client([gh_result(200,[{'id':1,'tag_name':'1.0.0','draft':False}]),
                                         gh_result(200,rows),gh_result(200,[{'id':100}])])
         self.assertEqual(len(client.release('1.0.0')['assets']),101)
         self.assertIn('page=2',run.call_args.args[0][-1])
 
     def test_asset_listing404_not_absent_release(self):
-        client, run, sleep = self.client([gh_result(200,{'id':1,'tag_name':'1.0.0','draft':False}),gh_result(404)])
+        client, run, sleep = self.client([gh_result(200,[{'id':1,'tag_name':'1.0.0','draft':False}]),gh_result(404)])
         with self.assertRaises(mirror.MirrorError) as caught:
             client.release('1.0.0')
         self.assertEqual(caught.exception.status,404)
@@ -479,16 +482,23 @@ class Response(io.BytesIO):
     status = 200
     headers = {}
 def download(request, **kwargs):
+    if request.full_url.endswith('/sources.json'):
+        import mirror
+        data = {'schemaVersion':1,'sources':[{'repository':'example/OfflineMirror','kind':'mirror',
+                'packages':{'com.google.firebase.'+m:'.' for m in mirror.MODULES}}]}
+        return Response(json.dumps(data).encode())
     assert request.full_url == 'https://firebase.google.com/support/release-notes/unity'
     return Response(b'<h2>Version 14.2.0 - November 19, 2026</h2>')
 def command(args, **kwargs):
     assert args[:2] == ['gh','api'], 'doctor attempted a write'
     endpoint = args[-1]
     status = 200 if 'per_page=100&page=' in endpoint else 404
-    data = [{'tag_name':'v14.2.0','draft':False,'prerelease':False}] if status == 200 else {'message':'Not Found'}
+    data = ([{'tag_name':'v14.2.0','draft':False,'prerelease':False}]
+            if 'firebase/firebase-unity-sdk' in endpoint else []) if status == 200 else {'message':'Not Found'}
     return subprocess.CompletedProcess(args, 0 if status == 200 else 1,
         'HTTP/2.0 '+str(status)+' Status\\nContent-Type: application/json\\n\\n'+json.dumps(data),'fixture status')
-sys.argv = ['mirror.py','--doctor','--receipt',sys.argv[1],'--summary',sys.argv[2]]
+sys.argv = ['mirror.py','--doctor','--receipt',sys.argv[1],'--summary',sys.argv[2],
+            '--checkpoint',sys.argv[1]+'.verified']
 with patch('urllib.request.OpenerDirector.open',side_effect=download), patch('subprocess.run',side_effect=command):
     runpy.run_path('mirror.py',run_name='__main__')
 """
@@ -735,6 +745,268 @@ class FirebaseTests(unittest.TestCase):
             with patch.object(self.source,'MODULES',modules), self.assertRaises(mirror.MirrorError):
                 self.inventory()
 
+
+
+class ResumeAndQuotaTests(unittest.TestCase):
+    """Exercise persisted verification and request budgets with real producer paths."""
+    run_inventory = ContractTests.run_inventory
+    assert_error = ContractTests.assert_error
+
+    def setUp(self):
+        ContractTests.setUp(self)
+        self.checkpoint_path = Path(self.folder.name) / 'verified.json'
+        self.checkpoint = mirror.VerifiedCheckpoint(self.checkpoint_path, self.github.repository)
+        self.producer.checkpoint = self.checkpoint
+
+    def test_checkpoint_resume_skips_verified_bytes_but_doctor_downloads(self):
+        item = package()
+        self.producer.publish(item)
+        resumed = mirror.Producer(TOOLING, self.github, Mock(), checkpoint=
+            mirror.VerifiedCheckpoint(self.checkpoint_path, self.github.repository))
+        state, info = resumed.publish(replace(item, read=Mock(side_effect=AssertionError('source'))))
+        self.assertEqual(state, 'existing')
+        self.assertTrue(info['checkpointVerified'])
+        resumed.http.get.assert_not_called()
+        resumed.mode = 'doctor'
+        resumed.http = Mock(wraps=MemoryHttp(self.github))
+        self.assertEqual(resumed.publish(item)[0], 'existing')
+        resumed.http.get.assert_called_once()
+
+    def test_changed_checkpoint_asset_is_rejected_before_download_or_write(self):
+        item = package()
+        self.producer.publish(item)
+        asset = self.github.release(item.version)['assets'][0]
+        for key, value in [('id', 777), ('size', asset['size']+1), ('digest', 'sha256:'+'0'*64),
+                           ('updated_at', 'changed')]:
+            original = dict(asset)
+            asset[key] = value
+            self.github.writes.clear()
+            self.assert_error('E_IMMUTABLE', lambda: self.producer.publish(item))
+            self.assertEqual(self.github.writes, [])
+            asset.clear(); asset.update(original)
+        self.github.releases[item.version]['id'] += 100
+        self.assert_error('E_IMMUTABLE', lambda: self.producer.publish(item))
+
+    def test_missing_checkpoint_asset_or_release_never_recreated(self):
+        item = package()
+        self.producer.publish(item)
+        release = self.github.releases[item.version]
+        self.github.writes.clear()
+        asset = release['assets'].pop()
+        self.assert_error('E_IMMUTABLE', lambda: self.producer.publish(item))
+        release['assets'].append(asset)
+        del self.github.releases[item.version]
+        self.assert_error('E_IMMUTABLE', lambda: self.producer.publish(item))
+        self.assertEqual(self.github.writes, [])
+
+    def test_checkpoint_without_api_digest_always_downloads_and_checks_bytes(self):
+        item = replace(package(), provenance=replace(package().provenance, digest=None))
+        seed(self.github, item)
+        asset = self.github.release(item.version)['assets'][0]
+        asset['digest'] = None
+        self.producer.http = Mock(wraps=MemoryHttp(self.github))
+        self.producer.publish(item)
+        self.producer.publish(item)
+        self.assertEqual(self.producer.http.get.call_count, 2)
+        original = self.github.blobs[asset['browser_download_url']]
+        changed = original[:4] + b'\x01' + original[5:]
+        self.github.blobs[asset['browser_download_url']] = changed
+        self.assertEqual(len(changed), asset['size'])
+        self.assert_error('E_IMMUTABLE', lambda: self.producer.publish(item))
+
+    def test_invalid_checkpoint_and_scope_fail_closed(self):
+        for data in (b'bad', b'[]', b'{"schemaVersion":1,"verified":[]}'):
+            self.checkpoint_path.write_bytes(data)
+            self.assert_error('E_CHECKPOINT', lambda: mirror.VerifiedCheckpoint(
+                self.checkpoint_path, self.github.repository))
+        self.checkpoint_path.unlink()
+        self.producer.publish(package())
+        self.assert_error('E_CHECKPOINT', lambda: mirror.VerifiedCheckpoint(
+            self.checkpoint_path, 'another/Mirror'))
+
+    def test_reconciled_failure_must_match_upstream_before_checkpoint(self):
+        item = replace(package(), provenance=replace(package().provenance, digest=None))
+        upload = self.github.upload
+        def changed(version, path):
+            path.write_bytes(archive_bytes(extra={'different': b'bytes'}))
+            upload(version, path)
+        self.github.upload = changed
+        self.assert_error('E_IMMUTABLE', lambda: self.producer.publish(item))
+        self.assertFalse(self.checkpoint_path.exists())
+
+    def test_primary_secondary_rate_and_success_remaining_zero_latch(self):
+        for status, headers in [(403, {'X-RateLimit-Remaining':'0', 'X-RateLimit-Reset':'12345'}),
+                                (403, {'Retry-After':'20'}), (429, {'Retry-After':'2'})]:
+            command = Mock(return_value=gh_result(status, headers=headers))
+            client = mirror.GitHub('example/Mirror', run=command, sleep=Mock())
+            error = self.assert_error('E_GH_RATE_LIMIT', lambda: client.api('endpoint'))
+            self.assertEqual(error.headers, {k.lower():v for k,v in headers.items()})
+            self.assert_error('E_GH_RATE_LIMIT', lambda: client.api('another'))
+            self.assert_error('E_GH_RATE_LIMIT', lambda: client.upload('1.0.0', Path('x')))
+            command.assert_called_once()
+            client.sleep.assert_not_called()
+        command = Mock(return_value=gh_result(200, [], headers={
+            'X-RateLimit-Remaining':'0', 'X-RateLimit-Reset':'12345'}))
+        client = mirror.GitHub('example/Mirror', run=command)
+        self.assertEqual(client.api('endpoint'), [])
+        error = self.assert_error('E_GH_RATE_LIMIT', lambda: client.api('another'))
+        self.assertIn('12345', str(error))
+        command.assert_called_once()
+        client.releases = {}
+        self.assert_error('E_GH_RATE_LIMIT', lambda: client.release('1.0.0'))
+        command.assert_called_once()
+
+    def test_quota_stops_inventory_and_next_run_resumes_verified_prefix(self):
+        first, second, third = package(), package('com.example.two'), package('com.example.three')
+        original = self.github.release
+        def release(version, **kwargs):
+            if self.checkpoint_path.exists():
+                raise mirror.MirrorError('E_GH_RATE_LIMIT', 'quota reset=12345', status=403,
+                                         headers={'x-ratelimit-reset':'12345'})
+            return original(version, **kwargs)
+        self.github.release = Mock(side_effect=release)
+        code, receipt = self.run_inventory([first, second, third])
+        self.assertEqual(code, 1)
+        self.assertEqual(receipt['summary']['mirrored'], 1)
+        self.assertEqual(receipt['summary']['failed'], 1)
+        self.assertEqual(receipt['unprocessed'], 1)
+        calls = self.github.release.call_count
+        self.github.release = original
+        self.producer.checkpoint = mirror.VerifiedCheckpoint(self.checkpoint_path, self.github.repository)
+        first = replace(first, read=Mock(side_effect=AssertionError('verified upstream')))
+        self.producer.http = Mock(wraps=MemoryHttp(self.github))
+        code, receipt = self.run_inventory([first, second, third])
+        self.assertEqual(code, 0)
+        self.assertEqual(receipt['summary']['existing'], 1)
+        self.assertEqual(receipt['summary']['mirrored'], 2)
+        self.assertTrue(receipt['packages'][0]['result']['checkpointVerified'])
+        self.assertEqual(self.producer.http.get.call_count, 2)
+        self.assertEqual(calls, 4)
+
+    def test_write_403_or_429_aborts_without_reconciliation_or_later_writes(self):
+        for status in (403, 429):
+            self.github = MemoryGitHub()
+            self.producer = mirror.Producer(TOOLING, self.github, MemoryHttp(self.github))
+            self.github.create = Mock(side_effect=mirror.MirrorError('E_GH_WRITE', 'denied', status=status))
+            self.github.release = Mock(return_value=None)
+            code, receipt = self.run_inventory([package(), package('com.example.two')])
+            self.assertEqual(code, 1)
+            self.assertEqual(receipt['unprocessed'], 1)
+            self.github.create.assert_called_once()
+            self.github.release.assert_called_once()
+
+    def test_full_148_by_15_inventory_uses_92_gets_under_cap_1000(self):
+        versions = [f'1.0.{i}' for i in range(148)]
+        releases = [{'id':i+1, 'tag_name':v, 'draft':False} for i,v in enumerate(versions[:91])]
+        calls = []
+        def command(args, **kwargs):
+            calls.append(args[-1])
+            self.assertLessEqual(len(calls), 1000)
+            if '/assets?' in args[-1]:
+                return gh_result(200, [])
+            self.assertIn('/releases?per_page=100&page=1', args[-1])
+            return gh_result(200, releases)
+        client = mirror.GitHub('example/Mirror', run=command)
+        for version in versions:
+            for module in mirror.MODULES:
+                release = client.release(version)
+                self.assertEqual(release is not None, version in versions[:91])
+        self.assertEqual(len(calls), 92)
+
+    def test_real_github_adapter_updates_cache_after_create_and_upload(self):
+        for ambiguous in (False, True):
+            service = MemoryGitHub()
+            calls = []
+            def command(args, **kwargs):
+                calls.append(args)
+                if args[1] == 'api':
+                    endpoint = args[-1]
+                    if '/releases/tags/' in endpoint:
+                        row = service.release(endpoint.rsplit('/',1)[1])
+                        return gh_result(200 if row else 404, row)
+                    if '/assets?' in endpoint:
+                        identity = int(endpoint.split('/releases/')[1].split('/')[0])
+                        release = next(row for row in service.releases.values() if row['id'] == identity)
+                        return gh_result(200, release['assets'])
+                    self.assertIn('/releases?per_page=100&page=1', endpoint)
+                    return gh_result(200, list(service.releases.values()))
+                if args[2] == 'create':
+                    service.create(package(version=args[3]))
+                else:
+                    self.assertEqual(args[2], 'upload')
+                    service.upload(args[3], Path(args[4]))
+                    if ambiguous:
+                        return subprocess.CompletedProcess(args, 1, '', 'HTTP 502 response lost')
+                return subprocess.CompletedProcess(args, 0, '', '')
+            client = mirror.GitHub(service.repository, run=command)
+            producer = mirror.Producer(TOOLING, client, MemoryHttp(service))
+            first, second = package(), package('com.example.two')
+            self.assertEqual(producer.publish(first)[0], 'mirrored')
+            self.assertEqual(producer.publish(second)[0], 'mirrored')
+            self.assertEqual(len(client.release(first.version)['assets']), 2)
+            self.assertEqual(len(calls), 10)
+            self.assertEqual(producer.publish(first)[0], 'existing')
+            self.assertEqual(len(calls), 10)
+            self.assertEqual([row[0] for row in service.writes], ['create','upload','upload'])
+
+    def test_release_inventory_and_assets_paginate_once_and_refresh_after_write(self):
+        releases = [{'id':i+1, 'tag_name':f'1.0.{i}', 'draft':False} for i in range(100)]
+        command = Mock(side_effect=[gh_result(200, releases), gh_result(200, []),
+            gh_result(200, [{'id':i} for i in range(100)]), gh_result(200, [{'id':100}]),
+            gh_result(200, {'id':1,'tag_name':'1.0.0','draft':False}), gh_result(200, [{'id':101}])])
+        client = mirror.GitHub('example/Mirror', run=command)
+        self.assertEqual(len(client.release('1.0.0')['assets']), 101)
+        self.assertEqual(len(client.release('1.0.0')['assets']), 101)
+        self.assertIsNone(client.release('2.0.0'))
+        self.assertEqual(command.call_count, 4)
+        self.assertEqual(client.release('1.0.0', refresh=True)['assets'], [{'id':101}])
+        self.assertEqual(client.release('1.0.0')['assets'], [{'id':101}])
+        self.assertEqual(command.call_count, 6)
+
+
+class OwnershipPreflightTests(unittest.TestCase):
+    repository = 'riseongamestudio/FirebaseMirror'
+
+    def mapping(self):
+        return {'schemaVersion':1, 'sources':[{'repository':self.repository, 'kind':'mirror',
+                'packages':{'com.google.firebase.'+m:'.' for m in mirror.MODULES}}]}
+
+    def check(self, data, inventory=()):
+        http = Mock()
+        http.get.return_value = mirror.ReadResult(json.dumps(data).encode(), mirror.SOURCES_URL, 200)
+        return mirror.ownership_preflight(http, self.repository, inventory, TOOLING[0])
+
+    def test_all_15_module_handoff_and_unknown_wrong_duplicate_fail(self):
+        self.assertEqual(self.check(self.mapping())['modules'], 15)
+        for mode in ('legacy', 'unknown', 'wrong', 'duplicate'):
+            mapping = self.mapping()
+            inventory = []
+            if mode == 'legacy':
+                del mapping['sources'][0]['packages']['com.google.firebase.instance-id']
+            if mode == 'unknown':
+                inventory = [package('com.google.firebase.unknown')]
+            if mode == 'wrong':
+                mapping['sources'][0]['repository'] = 'another/Mirror'
+            if mode == 'duplicate':
+                mapping['sources'].append({'repository':'another/Mirror','kind':'mirror',
+                    'packages':{'com.google.firebase.app':'.'}})
+            with self.subTest(mode=mode), self.assertRaises(mirror.MirrorError) as caught:
+                self.check(mapping, inventory)
+            self.assertEqual(caught.exception.code, 'E_OWNERSHIP')
+
+    def test_failed_preflight_prevents_all_writes_and_source_downloads(self):
+        github = MemoryGitHub()
+        item = package()
+        read = Mock(wraps=item.read)
+        producer = mirror.Producer(TOOLING, github, MemoryHttp(github))
+        with tempfile.TemporaryDirectory() as temp, patch('sys.stderr', new_callable=io.StringIO):
+            receipt = Path(temp)/'receipt.json'
+            code = mirror.run(lambda: [replace(item,read=read)], producer, receipt, Path(temp)/'summary.md',
+                              preflight=lambda inventory: self.check(self.mapping(), inventory))
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(receipt.read_bytes())['errors'][0]['code'], 'E_OWNERSHIP')
+        read.assert_not_called()
+        self.assertEqual(github.writes, [])
 
 if __name__ == '__main__':
     try:

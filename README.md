@@ -45,7 +45,7 @@ Người dùng thêm ví dụ sau vào object `dependencies`; project đã khai 
 
 ## Người vận hành mirror
 
-Workflow `Mirror` chạy hằng ngày hoặc qua Actions > Mirror > Run workflow, có giới hạn 60 phút và serialize các lượt chạy. Repo maintainer cấp `contents: write` qua `github.token` cho việc tạo Release/upload trong repo này. Producer khám phá toàn inventory trước khi ghi, kiểm archive bằng validator UPM đã pin và chỉ upload asset thiếu. Producer tải lại asset sau upload để kiểm trạng thái uploaded, size, identity và SHA-256; tên trùng không đủ để tính thành công.
+Workflow `Mirror` chạy hằng ngày hoặc qua Actions > Mirror > Run workflow, có giới hạn 60 phút và serialize các lượt chạy. Repo maintainer cấp `contents: write` qua `github.token` cho việc tạo Release/upload trong repo này. Producer khám phá toàn inventory trước khi ghi, đọc `sources.json` trên nhánh main công khai của consumer UPM và yêu cầu đủ 15 module thuộc đúng owner FirebaseMirror. Registry maintainer đưa mapping đã duyệt lên consumer trước khi cho phép producer publish; mapping local chưa đủ để qua preflight. Producer kiểm archive bằng validator UPM đã pin và chỉ upload asset thiếu. Producer tải lại asset sau upload để kiểm trạng thái uploaded, size, identity và SHA-256; tên trùng không đủ để tính thành công.
 
 Người kiểm dùng Python 3.11 và gh CLI. Người chuẩn bị tooling chạy các lệnh sau; bootstrap chỉ tải bundle chuẩn tại SHA trong `tooling-pin.json` rồi xác minh digest, không ghi GitHub:
 
@@ -57,9 +57,13 @@ python -m pip install -r .riseon-tooling/tools/riseon/requirements.txt
 
 Người có bundle local đúng pin dùng `python bootstrap.py --source <UPM-hoặc-bundle-local>` để chuẩn bị offline. Bundle đã tồn tại nhưng sai bytes làm lệnh lỗi; người đổi pin chuẩn bị và kiểm bundle sạch riêng.
 
-Người kiểm asset hiện hữu đặt `GITHUB_REPOSITORY=riseongamestudio/FirebaseMirror`, xác thực gh bằng quyền đọc phù hợp rồi chạy `python mirror.py --doctor`. Doctor đọc inventory và asset, tải lại bytes để validate, không tạo/upload/xóa asset và không tải tarball Google cho asset thiếu. Người kiểm archive mới chạy `python mirror.py --dry-run`; lệnh này tải và validate nguồn thiếu, không ghi GitHub. Người được phép publish chạy `python mirror.py` sau khi kiểm receipt.
+Người kiểm asset hiện hữu đặt `GITHUB_REPOSITORY=riseongamestudio/FirebaseMirror`, xác thực gh bằng quyền đọc phù hợp rồi chạy `python mirror.py --doctor`. Doctor đọc inventory và asset, tải lại bytes để validate, không tạo/upload/xóa asset và không tải tarball Google cho asset thiếu. Người kiểm archive mới chạy `python mirror.py --dry-run`; lệnh này tải và validate nguồn thiếu, không ghi GitHub. Người được phép publish chạy `python mirror.py` sau khi kiểm receipt và hoàn tất bàn giao mapping consumer. Preflight cũng áp dụng cho doctor/dry-run; thiếu hoặc trùng owner làm lệnh lỗi trước mọi upload.
 
-Người vận hành đọc `mirror-receipt.json` và `mirror-summary.md`: discovered/existing/mirrored/404/rejected/failed, provenance URL/ref, terms, manifest license, digest archive và license/notice files. Dry-run có thêm validated. Producer checkpoint sau từng package; archive lỗi giữ lượt chạy đỏ nhưng vẫn xử lý package tốt. Parser rỗng/sai schema, lỗi quyền hoặc lỗi mạng không thành “không có bản mới”. Nếu mọi ứng viên đều trả 404 và không có asset hợp lệ, producer báo `E_SOURCE_UNAVAILABLE`, exit 1 và không tạo Release rỗng.
+Người vận hành đọc `mirror-receipt.json` và `mirror-summary.md`: discovered/existing/mirrored/404/rejected/failed, provenance URL/ref, terms, manifest license, digest archive và license/notice files. Dry-run có thêm validated. Producer ghi receipt sau từng package; archive lỗi giữ lượt chạy đỏ nhưng vẫn xử lý package tốt. Người vận hành xem `unprocessed` để biết số ứng viên chưa xử lý khi lượt chạy dừng.
+
+Người chạy lại giữ `mirror-verified.json` hoặc chọn `--checkpoint <đường dẫn>`; producer ghi file này sau mỗi lần xác minh bytes thành công. Workflow restore checkpoint và save cả khi producer lỗi. Checkpoint gắn với repository, fingerprint validator, provenance, release ID và metadata asset. Producer chỉ bỏ tải lại asset khi GitHub còn báo cùng ID, trạng thái uploaded, size, URL, thời điểm cập nhật và SHA-256 đã kiểm; asset thiếu digest vẫn được tải và đối chiếu bytes. Doctor luôn tải lại bytes. Người xử lý `E_IMMUTABLE` giữ checkpoint và nhờ maintainer điều tra asset đã đổi hoặc mất; checkpoint sai schema hoặc sai repository/tooling báo `E_CHECKPOINT`, cần kiểm lại bằng file checkpoint riêng.
+
+Người vận hành giữ toàn lịch sử module/version; producer lấy danh sách Release phân trang một lần trong lượt chạy, lấy assets một lần cho mỗi Release đã gặp và cập nhật cache sau create/upload. Khi GitHub báo hết quota hoặc secondary rate limit, producer dừng gọi tiếp, ghi reset/retry-after khi API cung cấp và trả exit 1. Người chạy lại chờ mốc đó rồi dùng cùng checkpoint để tiếp tục phần còn thiếu. Parser rỗng/sai schema, lỗi quyền hoặc lỗi mạng không thành “không có bản mới”. Nếu mọi ứng viên đều trả 404 và không có asset hợp lệ, producer báo `E_SOURCE_UNAVAILABLE`, exit 1 và không tạo Release rỗng.
 
 Người xử lý lỗi phân biệt các tình trạng sau:
 
@@ -67,7 +71,9 @@ Người xử lý lỗi phân biệt các tình trạng sau:
 |---|---|
 | HTTP 404 tarball Google | Xem module/version ghi trong receipt; các module khác vẫn được xử lý |
 | 401/403 | Kiểm quyền; không coi là thiếu Release/tarball |
-| 429/5xx/transport | Xem status, stderr và rate headers; GET retry tối đa 3 lần với khoảng chờ tối đa 10 giây; chạy lại sau khi xử lý nguyên nhân |
+| `E_GH_RATE_LIMIT`, GitHub 429 hoặc 403 có rate headers | Xem reset/retry-after trong receipt/summary, chờ rồi chạy lại với cùng checkpoint; lượt hiện tại dừng ở lỗi rate đầu tiên |
+| 5xx/transport; 429 từ nguồn Google | Xem status, stderr và headers; GET retry tối đa 3 lần với khoảng chờ tối đa 10 giây; chạy lại sau khi xử lý nguyên nhân |
+| `E_OWNERSHIP` | Registry maintainer đối chiếu đủ 15 module và owner duy nhất trong consumer main; producer giữ toàn inventory lịch sử |
 | `ASSET_PENDING`, starter hoặc size 0 | Ghi đúng asset ID và nhờ maintainer kiểm trạng thái đã served trước remediation; producer không xóa hoặc clobber |
 | Archive/identity/digest/budget lỗi | Xem diagnostic; không upload bytes bị từ chối |
 | Upload mất response | Producer đối chiếu asset quan sát được và bytes; chưa xác minh được thì giữ lỗi, chạy lại để resume phần thiếu |

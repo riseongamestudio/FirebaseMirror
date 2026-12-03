@@ -45,11 +45,25 @@ jobs:
       - name: Verify tooling before installing dependencies
         run: python3 mirror.py --verify-tooling
       - run: python3 -m pip install -r .riseon-tooling/tools/riseon/requirements.txt
+      - name: Restore verified assets for resume
+        id: verified
+        uses: actions/cache/restore@v4
+        with:
+          path: mirror-verified.json
+          key: mirror-verified-v1-${{ hashFiles('tooling-pin.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            mirror-verified-v1-${{ hashFiles('tooling-pin.json') }}-
       - name: Mirror packages
         id: producer
         run: python3 mirror.py
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Save verified assets even after a partial run
+        if: always() && steps.producer.outcome != 'skipped' && hashFiles('mirror-verified.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: mirror-verified.json
+          key: ${{ steps.verified.outputs.cache-primary-key }}
       - name: Request Index for verified uploads
         if: always() && steps.producer.outcome != 'skipped'
         shell: bash
@@ -91,5 +105,6 @@ jobs:
           name: mirror-receipt
           path: |
             mirror-receipt.json
+            mirror-verified.json
             mirror-summary.md
           if-no-files-found: warn

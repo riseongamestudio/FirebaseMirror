@@ -24,6 +24,7 @@ HTTP_TIMEOUT = 60
 COMMAND_TIMEOUT = 120
 MAX_RETRY_DELAY = 10
 MAX_DISCOVERED = 20000
+SOURCES_URL = "https://raw.githubusercontent.com/riseongamestudio/upm/main/sources.json"
 
 
 
@@ -210,6 +211,91 @@ def packages(http=None, github=None, *, archive_limit):
 
 
 
+def ownership_preflight(http, repository, inventory, config):
+    """Check the consumer's current allowlist before the first release write."""
+    try:
+        data = http.get(SOURCES_URL, limit=MAX_SOURCE_BYTES).data
+        mapping = config.json_object(data)
+        if (type(mapping.get("schemaVersion")) is not int or mapping["schemaVersion"] != 1
+                or not isinstance(mapping.get("sources"), list)):
+            raise ValueError("Invalid consumer sources schema")
+        owners, repositories = {}, set()
+        for source in mapping["sources"]:
+            if not isinstance(source, dict):
+                raise ValueError("Invalid source entry")
+            repo = source["repository"]
+            if not isinstance(repo, str) or repo in repositories:
+                raise ValueError("Duplicate/invalid source repository")
+            repositories.add(repo)
+            if not isinstance(source["packages"], dict) or not source["packages"]:
+                raise ValueError("Invalid source packages")
+            for name, directory in source["packages"].items():
+                if name in owners:
+                    raise ValueError("Duplicate package owner: " + name)
+                owners[name] = (repo, source["kind"], directory)
+        names = {"com.google.firebase." + module for module in MODULES}
+        names.update(package.name for package in inventory)
+        missing = sorted(name for name in names if owners.get(name) != (repository, "mirror", "."))
+        if missing:
+            raise ValueError("Missing/wrong mirror owner: " + ", ".join(missing))
+        return {"url": SOURCES_URL, "sha256": hashlib.sha256(data).hexdigest(),
+                "repository": repository, "modules": len(MODULES)}
+    except (ValueError, KeyError, TypeError) as error:
+        raise MirrorError("E_OWNERSHIP", str(error)) from error
+
+
+def stop_github(error):
+    return (getattr(error, "code", "") == "E_GH_RATE_LIMIT" or
+            (getattr(error, "code", "").startswith("E_GH_") and
+             getattr(error, "status", None) in (401, 403, 429)))
+
+
+class VerifiedCheckpoint:
+    """Persist only verified bytes, scoped to repository and validator fingerprint."""
+    def __init__(self, path, repository):
+        self.path = Path(path)
+        pin = json.loads((ROOT / "tooling-pin.json").read_bytes())
+        self.scope = {"contract": "riseon-mirror/2", "repository": repository, "tooling": pin}
+        self.rows = {}
+        if self.path.exists():
+            try:
+                data = json.loads(self.path.read_bytes())
+                if data.get("schemaVersion") != 1 or not isinstance(data.get("verified"), dict):
+                    raise ValueError("Invalid checkpoint schema")
+                if data.get("scope") != self.scope:
+                    raise ValueError("Checkpoint repository/tooling differs; use a separate checkpoint")
+                self.rows = data["verified"]
+            except (ValueError, AttributeError) as error:
+                raise MirrorError("E_CHECKPOINT", str(error)) from error
+
+    def entry(self, package, release, asset):
+        key = f"{package.name}@{package.version}"
+        identity = {"name": package.name, "version": package.version, "releaseId": release["id"],
+                    "provenance": asdict(package.provenance),
+                    "asset": {name: asset.get(name) for name in
+                              ("id", "name", "state", "size", "digest", "browser_download_url", "updated_at")}}
+        previous = self.rows.get(key)
+        if key in self.rows:
+            if not isinstance(previous, dict) or previous.get("identity") != identity:
+                raise MirrorError("E_IMMUTABLE", "Checkpoint asset metadata changed: " + key)
+            info = previous.get("result")
+            if (not isinstance(info, dict) or not isinstance(info.get("digest"), str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", info["digest"])
+                    or info.get("assetId") != asset["id"] or info.get("size") != asset["size"]
+                    or info.get("url") != asset["browser_download_url"]
+                    or (asset.get("digest") is not None and info["digest"] != asset["digest"])):
+                raise MirrorError("E_CHECKPOINT", "Invalid verified result: " + key)
+        return key, identity, previous
+
+    def record(self, key, identity, info):
+        self.rows[key] = {"identity": identity, "result": info}
+        payload = {"schemaVersion": 1, "scope": self.scope, "verified": self.rows}
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_name(self.path.name + ".tmp")
+        temporary.write_bytes((json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        temporary.replace(self.path)
+
+
 def retry_delay(headers, attempt):
     value = headers.get("retry-after")
     if value is not None:
@@ -284,8 +370,12 @@ class GitHub:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository or ""):
             raise MirrorError("E_REPOSITORY", "Set GITHUB_REPOSITORY to owner/repository")
         self.repository, self.run, self.sleep = repository, run, sleep
+        self.releases = None
+        self.blocked = None
 
     def command(self, args):
+        if self.blocked is not None:
+            raise self.blocked
         try:
             return self.run(["gh", *args], capture_output=True, text=True, encoding="utf-8",
                             timeout=COMMAND_TIMEOUT, check=False)
@@ -310,6 +400,17 @@ class GitHub:
                 if not sep:
                     raise MirrorError("E_GH_RESPONSE", "Malformed HTTP header", status=status, stderr=result.stderr)
                 headers[key.lower()] = value.strip()
+            if status in (403, 429) and (headers.get("x-ratelimit-remaining") == "0" or status == 429
+                                         or "retry-after" in headers):
+                self.blocked = MirrorError("E_GH_RATE_LIMIT",
+                    "GitHub quota exhausted; reset=" + headers.get("x-ratelimit-reset", "unknown") +
+                    "; retry-after=" + headers.get("retry-after", "unknown") + "; resume from checkpoint",
+                    status=status, stderr=result.stderr, headers=headers)
+                raise self.blocked
+            if headers.get("x-ratelimit-remaining") == "0":
+                self.blocked = MirrorError("E_GH_RATE_LIMIT",
+                    "GitHub quota exhausted; reset=" + headers.get("x-ratelimit-reset", "unknown") +
+                    "; resume from checkpoint", status=403, headers=headers)
             if status == 404 and absent404 and result.returncode != 0:
                 return None
             if status == 200 and result.returncode == 0:
@@ -325,19 +426,43 @@ class GitHub:
                               status=status, stderr=result.stderr, headers=headers)
         raise AssertionError("unreachable")
 
-    def release(self, version):
-        endpoint = f"repos/{self.repository}/releases/tags/{urllib.parse.quote(version, safe='')}"
-        release = self.api(endpoint, absent404=True)
+    def release(self, version, *, refresh=False):
+        if self.blocked is not None:
+            raise self.blocked
+        if self.releases is None:
+            releases = {}
+            for page in range(1, 102):
+                rows = self.api(f"repos/{self.repository}/releases?per_page=100&page={page}")
+                if not isinstance(rows, list) or len(rows) > 100:
+                    raise MirrorError("E_GH_SCHEMA", "Expected release inventory pages")
+                for row in rows:
+                    if not isinstance(row, dict) or not isinstance(row.get("tag_name"), str):
+                        raise MirrorError("E_GH_SCHEMA", "Invalid release inventory row")
+                    tag = row["tag_name"]
+                    if tag in releases:
+                        raise MirrorError("E_GH_SCHEMA", "Duplicate release tag")
+                    releases[tag] = dict(row, assets=None)
+                if len(rows) < 100:
+                    self.releases = releases
+                    break
+            else:
+                raise MirrorError("E_BUDGET", "Release inventory pagination exceeds budget")
+        if refresh:
+            endpoint = f"repos/{self.repository}/releases/tags/{urllib.parse.quote(version, safe='')}"
+            row = self.api(endpoint, absent404=True)
+            self.releases[version] = None if row is None else dict(row, assets=None)
+        release = self.releases.get(version)
         if release is None:
             return None
-        if (not isinstance(release, dict) or type(release.get("id")) is not int
-                or release.get("id", 0) <= 0 or release.get("tag_name") != version
-                or release.get("draft") is not False):
+        if (type(release.get("id")) is not int or release["id"] <= 0
+                or release.get("tag_name") != version or release.get("draft") is not False):
             raise MirrorError("E_GH_SCHEMA", "Release identity/draft state is invalid")
+        if release["assets"] is not None:
+            return release
         assets = []
         for page in range(1, 102):
             rows = self.api(f"repos/{self.repository}/releases/{release['id']}/assets?per_page=100&page={page}")
-            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            if not isinstance(rows, list) or len(rows) > 100 or any(not isinstance(row, dict) for row in rows):
                 raise MirrorError("E_GH_SCHEMA", "Expected a list of release assets")
             assets.extend(rows)
             if len(rows) < 100:
@@ -384,10 +509,11 @@ def validate_package(package, semver):
 
 
 class Producer:
-    def __init__(self, tooling, github, http):
+    def __init__(self, tooling, github, http, *, checkpoint=None):
         self.config, self.semver, self.validator = tooling
         self.github, self.http = github, http
         self.mode = "publish"
+        self.checkpoint = checkpoint
 
     def archive(self, data, package):
         if not isinstance(data, bytes) or not data or len(data) > self.config.MAX_ARCHIVE_BYTES:
@@ -412,14 +538,19 @@ class Producer:
                     if Path(name).name.lower().startswith(("license", "licence", "notice", "copying"))}
         return {"digest": digest, "size": len(data), "license": manifest.get("license"), "licenseFiles": licenses}
 
-    def present(self, release, package):
+    def present(self, release, package, *, expected_digest=None):
+        known = self.checkpoint is not None and f"{package.name}@{package.version}" in self.checkpoint.rows
         if release is None:
+            if known:
+                raise MirrorError("E_IMMUTABLE", "Checkpoint release is missing")
             return None
         filename = f"{package.name}-{package.version}.tgz"
         matches = [row for row in release["assets"] if row.get("name") == filename]
         if len(matches) > 1:
             raise MirrorError("E_GH_SCHEMA", "Duplicate asset name")
         if not matches:
+            if known:
+                raise MirrorError("E_IMMUTABLE", "Checkpoint asset is missing")
             return None
         asset = matches[0]
         size = asset.get("size")
@@ -433,13 +564,27 @@ class Producer:
         expected = f"https://github.com/{self.github.repository}/releases/download/{package.version}/{filename}"
         if url != expected:
             raise MirrorError("E_GH_SCHEMA", "Asset download URL differs from repository/tag/name")
+        previous = None
+        if self.checkpoint is not None:
+            key, identity, previous = self.checkpoint.entry(package, release, asset)
+            if previous is not None and asset.get("digest") is not None and self.mode != "doctor":
+                if expected_digest is not None and previous["result"]["digest"] != expected_digest:
+                    raise MirrorError("E_IMMUTABLE", "Observed asset differs from validated upload")
+                return dict(previous["result"], checkpointVerified=True)
         data = self.http.get(url, limit=self.config.MAX_ARCHIVE_BYTES).data
         if len(data) != size:
             raise MirrorError("E_TRUNCATED", "Existing asset size differs from downloaded bytes")
         info = self.archive(data, package)
         if asset.get("digest") is not None and asset["digest"] != info["digest"]:
             raise MirrorError("E_DIGEST", "GitHub digest differs from downloaded asset")
-        return dict(info, assetId=asset["id"], url=url)
+        if expected_digest is not None and info["digest"] != expected_digest:
+            raise MirrorError("E_IMMUTABLE", "Observed asset differs from validated upload")
+        info = dict(info, assetId=asset["id"], url=url)
+        if previous is not None and previous["result"]["digest"] != info["digest"]:
+            raise MirrorError("E_IMMUTABLE", "Checkpoint digest differs from downloaded bytes")
+        if self.checkpoint is not None:
+            self.checkpoint.record(key, identity, info)
+        return info
 
     def publish(self, package):
         validate_package(package, self.semver)
@@ -467,11 +612,13 @@ class Producer:
             try:
                 self.github.create(package)
             except MirrorError as error:
+                if stop_github(error):
+                    raise
                 failure = error
             create_failure = failure
             try:
-                release = self.github.release(package.version)
-                present = self.present(release, package)
+                release = self.github.release(package.version, refresh=True)
+                present = self.present(release, package, expected_digest=info["digest"])
             except MirrorError as error:
                 if failure:
                     error.write_error = error_info(failure)
@@ -491,9 +638,11 @@ class Producer:
             try:
                 self.github.upload(package.version, path)
             except MirrorError as error:
+                if stop_github(error):
+                    raise
                 failure = error
             try:
-                present = self.present(self.github.release(package.version), package)
+                present = self.present(self.github.release(package.version, refresh=True), package, expected_digest=info["digest"])
             except MirrorError as error:
                 if failure:
                     error.write_error = error_info(failure)
@@ -519,12 +668,12 @@ def error_info(error):
     return result
 
 
-def run(packages, producer, receipt_path, summary_path, *, require_available=False):
+def run(packages, producer, receipt_path, summary_path, *, require_available=False, preflight=None):
     receipt = {"schemaVersion": 1, "contract": "riseon-mirror/1",
         "archiveBudget": {key: getattr(producer.config, key) for key in ("MAX_ARCHIVE_BYTES", "MAX_ARCHIVE_FILE_BYTES", "MAX_ARCHIVE_TOTAL_BYTES", "MAX_FILES")}, "toolingSha": json.loads(
         (ROOT / "tooling-pin.json").read_bytes())["sha"], "indexRequest": "INDEX_NOT_REQUESTED", "mode": producer.mode, "partial": False,
         "summary": {key: 0 for key in ("discovered", "existing", "mirrored", "404", "rejected", "failed")},
-        "packages": [], "errors": []}
+        "packages": [], "errors": [], "unprocessed": 0}
     if producer.mode == "dry-run":
         receipt["summary"]["validated"] = 0
     seen = set()
@@ -538,31 +687,40 @@ def run(packages, producer, receipt_path, summary_path, *, require_available=Fal
         if not inventory:
             raise MirrorError("E_SOURCE_SCHEMA", "Source unexpectedly yielded no packages")
         receipt["summary"]["discovered"] = len(inventory)
+        receipt["unprocessed"] = len(inventory)
         for package in inventory:
             validate_package(package, producer.semver)
             identity = package.name, package.version
             if identity in seen:
                 raise MirrorError("E_SOURCE_SCHEMA", "Duplicate discovered package/version")
             seen.add(identity)
+        if preflight is not None:
+            receipt["ownership"] = preflight(inventory)
         for package in inventory:
             row = {"name": package.name, "version": package.version, "provenance": asdict(package.provenance)}
+            halt = False
             try:
                 state, result = producer.publish(package)
                 row.update(state=state, result=result)
             except Exception as error:
+                halt = stop_github(error)
                 code = getattr(error, "code", "E_UNEXPECTED")
                 state = "rejected" if code in ("E_ARCHIVE", "E_DIGEST", "E_SOURCE_SCHEMA", "E_BUDGET", "E_IMMUTABLE") else "failed"
                 row.update(state=state, error=error_info(error))
                 print(json.dumps(dict(package=package.name, version=package.version, **error_info(error))), file=sys.stderr)
             receipt["summary"][row["state"]] += 1
             receipt["packages"].append(row)
+            receipt["unprocessed"] = len(inventory) - len(receipt["packages"])
             receipt["partial"] = bool(receipt["summary"]["failed"] or receipt["summary"]["rejected"])
             save(receipt, receipt_path, summary_path)
+            if halt:
+                break
     except Exception as error:
         receipt["errors"].append(error_info(error))
         print(json.dumps(error_info(error)), file=sys.stderr)
         receipt["summary"]["failed"] += 1
     if (require_available and receipt["summary"]["404"]
+            and not (receipt["summary"]["failed"] or receipt["summary"]["rejected"])
             and not any(receipt["summary"].get(key, 0) for key in ("existing", "mirrored", "validated"))):
         error = MirrorError("E_SOURCE_UNAVAILABLE", "Every upstream candidate returned 404; inspect source URLs and inventory")
         receipt["errors"].append(error_info(error))
@@ -582,10 +740,13 @@ def save(receipt, receipt_path, summary_path):
     temporary.replace(receipt_path)
     lines = ["# Mirror", "", "| State | Count |", "|---|---:|"]
     lines += [f"| {key} | {value} |" for key, value in receipt["summary"].items()]
+    lines += ["", "Unprocessed: " + str(receipt.get("unprocessed", 0))]
     lines += ["", "Index request: " + receipt["indexRequest"], "", "See the receipt artifact for per-package diagnostics."]
     lines += ["", "| Package | Version | State | Diagnostic |", "|---|---|---|---|"]
     for row in receipt["packages"]:
         diagnostic = row.get("error", {}).get("code", "")
+        if row.get("error"):
+            diagnostic += ": " + row["error"]["message"].replace("|", "/").replace("\n", " ")
         lines.append(f"| {row['name']} | {row['version']} | {row['state']} | {diagnostic} |")
     for error in receipt["errors"]:
         lines.append("\nError: " + error["code"])
@@ -599,6 +760,7 @@ def main():
     parser.add_argument("--tooling-dir", default=str(ROOT / ".riseon-tooling"))
     parser.add_argument("--receipt", default="mirror-receipt.json")
     parser.add_argument("--summary", default="mirror-summary.md")
+    parser.add_argument("--checkpoint", default="mirror-verified.json", help="Persist verified immutable assets for resume")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--verify-tooling", action="store_true", help="Check bundle bytes without importing third-party dependencies")
     mode.add_argument("--doctor", action="store_true", help="Inspect assets without any writes")
@@ -620,9 +782,13 @@ def main():
             print("Pinned tooling bytes verified")
             return 0
         tooling = load_tooling(args.tooling_dir)
-        producer = Producer(tooling, GitHub(os.environ.get("GITHUB_REPOSITORY")), Http())
+        github = GitHub(os.environ.get("GITHUB_REPOSITORY"))
+        http = Http()
+        checkpoint = VerifiedCheckpoint(args.checkpoint, github.repository)
+        producer = Producer(tooling, github, http, checkpoint=checkpoint)
         producer.mode = "doctor" if args.doctor else "dry-run" if args.dry_run else "publish"
-        return run(lambda: packages(archive_limit=tooling[0].MAX_ARCHIVE_BYTES), producer, args.receipt, args.summary, require_available=True)
+        return run(lambda: packages(archive_limit=tooling[0].MAX_ARCHIVE_BYTES), producer, args.receipt, args.summary, require_available=True,
+                   preflight=lambda inventory: ownership_preflight(http, github.repository, inventory, tooling[0]))
     except Exception as error:
         receipt = {"schemaVersion": 1, "partial": True, "indexRequest": "INDEX_NOT_REQUESTED",
                    "summary": {"discovered": 0, "existing": 0, "mirrored": 0, "404": 0, "rejected": 0, "failed": 1},

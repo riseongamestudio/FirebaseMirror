@@ -50,7 +50,7 @@ class MemoryGitHub:
         self.releases, self.blobs, self.writes = {}, {}, []
         self.next_id = 1
 
-    def release(self, version):
+    def release(self, version, *, refresh=False):
         return self.releases.get(version)
 
     def create(self, package):
