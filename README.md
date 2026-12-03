@@ -78,6 +78,6 @@ Người xử lý lỗi phân biệt các tình trạng sau:
 | Archive/identity/digest/budget lỗi | Xem diagnostic; không upload bytes bị từ chối |
 | Upload mất response | Producer đối chiếu asset quan sát được và bytes; chưa xác minh được thì giữ lỗi, chạy lại để resume phần thiếu |
 
-Repo maintainer giữ asset đã phục vụ bất biến. Người vận hành dùng [runbook UPM tại revision đã pin](https://github.com/riseongamestudio/upm/blob/5afd0cf00bbfd6c1ec6ceb7006bcffb82373b5a4/docs/troubleshooting.md) để phối hợp registry maintainer; thay starter cần cho phép riêng theo đúng ID. Mirror không có đường tự sửa asset cũ.
+Repo maintainer giữ asset đã phục vụ bất biến. Người vận hành dùng [runbook UPM tại revision đã duyệt](https://github.com/riseongamestudio/upm/blob/e5542e61a264342e4cca91761aa0f976b6de8728/docs/troubleshooting.md) để phối hợp registry maintainer và chạy doctor UPM theo runbook để tải dist, đối chiếu checksum đã served. Người vận hành không dùng trạng thái Index `COMPLETE` để xác nhận dist cũ còn nguyên vẹn: Index bỏ qua version đã served. Repo maintainer chỉ thay starter khi được cho phép riêng theo đúng ID. Mirror không có đường tự sửa asset cũ.
 
 Người vận hành xem `archiveBudget` trong receipt: producer và Index dùng chung giới hạn archive từ tooling đã pin (384 MiB compressed, 1 GiB mỗi file, 1.280 MiB tar giải nén, 20.000 member). Nguồn số Firebase app 6.16.0 và biên dự phòng nằm trong config UPM. Producer không ghi đè budget source/JSON của validator.

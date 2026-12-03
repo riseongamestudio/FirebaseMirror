@@ -4,6 +4,7 @@
 
 ### Thay đổi
 
+- Người vận hành dùng runbook UPM tại revision đã duyệt để chạy doctor tải dist và đối chiếu checksum đã served; trạng thái Index `COMPLETE` không xác nhận dist cũ còn nguyên vẹn vì Index bỏ qua version đã served.
 - Người vận hành kiểm handoff đủ 15 module với owner duy nhất trong `sources.json` của consumer main trước mọi ghi; thiếu Dynamic Links/Instance ID hoặc sai owner làm preflight lỗi.
 - Người vận hành dùng cache Release/assets theo version cho toàn inventory; producer phân trang một lần và refresh sau create/upload để tiếp tục kiểm uploaded/size/identity/digest.
 - Người xử lý quota nhận reset/retry-after, exit 1 và số `unprocessed`; producer dừng ở lỗi rate đầu tiên, workflow lưu checkpoint verified để chạy lại. Checkpoint đổi metadata asset bị từ chối; thiếu API digest vẫn tải bytes, doctor luôn tải lại.
