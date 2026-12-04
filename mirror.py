@@ -122,35 +122,47 @@ MAX_SOURCE_BYTES = 4 * 1024 * 1024
 STABLE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 
 
-class _Headings(HTMLParser):
+class _ReleaseNotes(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.current = None
         self.headings = []
+        self.link = None
+        self.links = []
 
     def handle_starttag(self, tag, attrs):
         if tag == "h2":
             if self.current is not None:
                 raise MirrorError("E_SOURCE_SCHEMA", "Nested release-note headings")
             self.current = []
+        if tag == "a" and self.current is None:
+            if self.link is not None:
+                raise MirrorError("E_SOURCE_SCHEMA", "Nested release-note links")
+            self.link = (dict(attrs), [])
 
     def handle_data(self, data):
         if self.current is not None:
             self.current.append(data)
+        if self.link is not None:
+            self.link[1].append(data)
 
     def handle_endtag(self, tag):
         if tag == "h2" and self.current is not None:
             self.headings.append(" ".join("".join(self.current).split()))
             self.current = None
+        if tag == "a" and self.link is not None:
+            attrs, parts = self.link
+            self.links.append((attrs, " ".join("".join(parts).split())))
+            self.link = None
 
 
 def note_versions(data):
     try:
-        parser = _Headings()
+        parser = _ReleaseNotes()
         parser.feed(data.decode("utf-8"))
         parser.close()
-        if parser.current is not None:
-            raise ValueError("Unclosed release-note heading")
+        if parser.current is not None or parser.link is not None:
+            raise ValueError("Unclosed release-note heading/link")
         found = set()
         for heading in parser.headings:
             if not heading.startswith("Version "):
@@ -161,7 +173,23 @@ def note_versions(data):
             found.add(match[1])
         if not found:
             raise ValueError("Firebase release notes contain no version headings")
-        return found
+        archived = set()
+        for attrs, title in parser.links:
+            href = attrs.get("href") or ""
+            if not (title.startswith("Version ") or ("archive/unity" in href and "#" in href)):
+                continue
+            target = urllib.parse.urlsplit(urllib.parse.urljoin(RELEASE_NOTES, href))
+            match = re.fullmatch(r"Version (\S+) - .+", title)
+            if (target.scheme != "https" or target.netloc != "firebase.google.com"
+                    or target.path != "/support/release-notes/archive/unity" or target.query
+                    or not STABLE.fullmatch(target.fragment) or not match
+                    or match[1] != target.fragment
+                    or ("id" in attrs and attrs["id"] != target.fragment)):
+                raise ValueError("Invalid Firebase archived release-note link")
+            archived.add(target.fragment)
+        if not archived:
+            raise ValueError("Firebase release notes contain no archived version inventory")
+        return found | archived
     except (ValueError, UnicodeError) as error:
         raise MirrorError("E_SOURCE_SCHEMA", str(error)) from error
 

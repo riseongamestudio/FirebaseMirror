@@ -1,0 +1,2 @@
+# Keep the downloaded HTML bytes and upstream whitespace unchanged.
+firebase-release-notes.html -text whitespace=-blank-at-eol

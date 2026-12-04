@@ -488,7 +488,7 @@ def download(request, **kwargs):
                 'packages':{'com.google.firebase.'+m:'.' for m in mirror.MODULES}}]}
         return Response(json.dumps(data).encode())
     assert request.full_url == 'https://firebase.google.com/support/release-notes/unity'
-    return Response(b'<h2>Version 14.2.0 - November 19, 2026</h2>')
+    return Response(b'<h2>Version 14.2.0 - November 19, 2026</h2><a href="/support/release-notes/archive/unity#7.2.0">Version 7.2.0 - Date</a>')
 def command(args, **kwargs):
     assert args[:2] == ['gh','api'], 'doctor attempted a write'
     endpoint = args[-1]
@@ -509,8 +509,8 @@ with patch('urllib.request.OpenerDirector.open',side_effect=download), patch('su
                 capture_output=True,text=True,timeout=30)
             self.assertEqual(result.returncode, 1, result.stderr)
             data = json.loads(receipt.read_bytes())
-            self.assertEqual(data['summary']['discovered'], len(mirror.MODULES), result.stderr)
-            self.assertEqual(data['summary']['failed'], len(mirror.MODULES), result.stderr)
+            self.assertEqual(data['summary']['discovered'], 2 * len(mirror.MODULES), result.stderr)
+            self.assertEqual(data['summary']['failed'], 2 * len(mirror.MODULES), result.stderr)
             self.assertTrue(all(row['error']['code']=='ASSET_MISSING' for row in data['packages']),result.stderr)
             self.assertEqual(data['mode'], 'doctor')
 
@@ -551,7 +551,8 @@ class FirebaseTests(unittest.TestCase):
         self.source = mirror
         self.http = Mock()
         self.http.get.return_value = mirror.ReadResult(
-            b'<h2><a>Version 12.10.1 - June 26, 2025</a></h2><h2>Version 13.17.0 - September 17, 2026</h2>',
+            b'<h2><a>Version 12.10.1 - June 26, 2025</a></h2><h2>Version 13.17.0 - September 17, 2026</h2>'
+            b'<a href="/support/release-notes/archive/unity#12.10.1">Version 12.10.1 - Date</a>',
             self.source.RELEASE_NOTES, 200)
         self.api = Mock()
         self.api.api.return_value = [self.row('v14.2.0'), self.row('13.17.0'),
@@ -581,7 +582,8 @@ class FirebaseTests(unittest.TestCase):
         self.assertTrue(all(p.provenance.license == self.source.TERMS for p in items))
 
     def test_historical_modules_validate_and_mirror_original_bytes_with_current_modules(self):
-        notes = b'<h2>Version 7.2.0 - Date</h2><h2>Version 12.10.1 - Date</h2>'
+        notes = (b'<h2>Version 12.10.1 - Date</h2>'
+                 b'<a id="7.2.0" href="/support/release-notes/archive/unity#7.2.0">Version 7.2.0 - May 3, 2021</a>')
         self.api.api.return_value = [self.row('v14.2.0')]
         github = MemoryGitHub()
         originals = {}
@@ -641,6 +643,117 @@ class FirebaseTests(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(mirror.MirrorError) as caught:
                 self.source.note_versions(data)
             self.assertEqual(caught.exception.code, 'E_SOURCE_SCHEMA')
+
+    def test_saved_google_inventory_contains_all_148_snapshot_versions(self):
+        fixture = Path(__file__).parent / 'fixtures/firebase-release-notes.html'
+        data = fixture.read_bytes()
+        snapshot = json.loads(fixture.with_suffix('.json').read_bytes())
+        self.assertEqual(hashlib.sha256(data).hexdigest(), snapshot['sha256'])
+        expected = set(snapshot['headings']) | set(snapshot['archived'])
+        self.assertEqual((len(snapshot['headings']), len(snapshot['archived']), len(expected)), (40, 108, 148))
+        self.assertEqual(self.source.note_versions(data), expected)
+        self.http.get.return_value = mirror.ReadResult(data, self.source.RELEASE_NOTES, 200)
+        self.api.api.return_value = [self.row('v14.2.0')]
+        actual = self.source.versions(self.http, self.api)
+        self.assertEqual(actual, sorted(expected, key=lambda v: tuple(map(int, v.split('.')))))
+        self.assertTrue(set(snapshot['missingBefore']).issubset(actual))
+        self.assertEqual(len(snapshot['missingBefore']), 82)
+        self.assertIn('7.2.0', actual)
+        self.http.get.assert_called_once_with(self.source.RELEASE_NOTES, limit=self.source.MAX_SOURCE_BYTES)
+
+    def test_archive_relative_absolute_and_duplicate_links_union_with_github(self):
+        prefix = '<h2>Version 14.2.0 - Date</h2>'
+        links = [
+            '/support/release-notes/archive/unity#7.2.0',
+            'archive/unity#7.2.0',
+            'https://firebase.google.com/support/release-notes/archive/unity#7.2.0',
+            '//firebase.google.com/support/release-notes/archive/unity#7.2.0',
+        ]
+        data = (prefix + ''.join(f'<li><a id="7.2.0" href="{url}"><span>Version 7.2.0</span> - May 3, 2021</a></li>'
+                                 for url in links)).encode()
+        self.http.get.return_value = mirror.ReadResult(data, self.source.RELEASE_NOTES, 200)
+        self.api.api.return_value = [self.row('v14.2.0'), self.row('v7.2.0'), self.row('v15.0.0')]
+        self.assertEqual(self.source.versions(self.http, self.api), ['7.2.0', '14.2.0', '15.0.0'])
+
+    def test_archive_links_reject_wrong_origin_path_fragment_or_version(self):
+        valid = '/support/release-notes/archive/unity#7.2.0'
+        urls = [
+            'https://evil.example' + valid,
+            'https://firebase.google.com.evil.example' + valid,
+            'https://user@firebase.google.com' + valid,
+            'https://firebase.google.com:443' + valid,
+            'http://firebase.google.com' + valid,
+            '/support/release-notes/archive/android#7.2.0',
+            valid + '?bad', valid.replace('#', '?hl=en#'),
+            valid.replace('7.2.0', '07.2.0'), valid.replace('7.2.0', '7.2.0-preview'),
+            valid.replace('7.2.0', '7.2'), valid.replace('7.2.0', '7.2.1'),
+            valid.replace('7.2.0', '%37.2.0'), valid.replace('7.2.0', ''), '',
+        ]
+        prefix = '<h2>Version 14.2.0 - Date</h2>'
+        for url in urls:
+            with self.subTest(url=url), self.assertRaises(mirror.MirrorError) as caught:
+                self.source.note_versions((prefix + f'<a href="{url}">Version 7.2.0 - Date</a>').encode())
+            self.assertEqual(caught.exception.code, 'E_SOURCE_SCHEMA')
+        for link in (
+            f'<a id="7.2.1" href="{valid}">Version 7.2.0 - Date</a>',
+            f'<a href="{valid}">Version 7.2.0</a>',
+            f'<a href="{valid}">changed inventory text</a>',
+            f'<a href="{valid}">Version 7.2.0 - Date',
+            f'<a href="{valid}"><a>Version 7.2.0 - Date</a></a>',
+        ):
+            with self.subTest(link=link), self.assertRaises(mirror.MirrorError) as caught:
+                self.source.note_versions((prefix + link).encode())
+            self.assertEqual(caught.exception.code, 'E_SOURCE_SCHEMA')
+
+    def test_archive_inventory_loss_aborts_before_github_or_writes(self):
+        for data in (b'<h2>Version 14.2.0 - Date</h2>',
+                     b'<h2>Version 14.2.0 - Date</h2><a href="/support/release-notes/archive/unity">archive</a>'):
+            self.http.get.return_value = mirror.ReadResult(data, self.source.RELEASE_NOTES, 200)
+            github = MemoryGitHub()
+            producer = mirror.Producer(TOOLING, github, MemoryHttp(github))
+            with tempfile.TemporaryDirectory() as temp, patch('sys.stderr', new_callable=io.StringIO):
+                code = mirror.run(lambda: self.inventory(), producer, Path(temp)/'receipt.json', Path(temp)/'summary.md')
+                receipt = json.loads((Path(temp)/'receipt.json').read_bytes())
+            self.assertEqual(code, 1)
+            self.assertEqual(receipt['errors'][0]['code'], 'E_SOURCE_SCHEMA')
+            self.assertEqual(github.writes, [])
+            self.api.api.assert_not_called()
+
+    def test_archived_720_doctor_and_dry_run_use_production_discovery(self):
+        notes = (b'<h2>Version 14.2.0 - Date</h2>'
+                 b'<a href="/support/release-notes/archive/unity#7.2.0">Version 7.2.0 - May 3, 2021</a>')
+        self.api.api.return_value = [self.row('v14.2.0')]
+        legacy_name = 'com.google.firebase.instance-id'
+        data = archive_bytes(legacy_name, '7.2.0')
+        for mode in ('doctor', 'dry-run'):
+            with self.subTest(mode=mode):
+                github = MemoryGitHub()
+                upstream_reads = []
+                def read(url, *, limit, optional404=False):
+                    if url == self.source.RELEASE_NOTES:
+                        return mirror.ReadResult(notes, url, 200)
+                    self.assertTrue(optional404)
+                    upstream_reads.append(url)
+                    available = url.endswith('/com.google.firebase.instance-id-7.2.0.tgz')
+                    return mirror.ReadResult(data if available else None, url, 200 if available else 404)
+                self.http.get.side_effect = read
+                if mode == 'doctor':
+                    item = next(p for p in self.inventory() if (p.name, p.version) == (legacy_name, '7.2.0'))
+                    seed(github, item)
+                    upstream_reads.clear()
+                producer = mirror.Producer(TOOLING, github, MemoryHttp(github))
+                producer.mode = mode
+                with tempfile.TemporaryDirectory() as temp, patch('sys.stderr', new_callable=io.StringIO):
+                    code = mirror.run(lambda: self.inventory(), producer, Path(temp)/'receipt.json', Path(temp)/'summary.md',
+                                      require_available=True)
+                    receipt = json.loads((Path(temp)/'receipt.json').read_bytes())
+                self.assertEqual(receipt['summary']['discovered'], 30)
+                row = next(p for p in receipt['packages'] if (p['name'], p['version']) == (legacy_name, '7.2.0'))
+                self.assertEqual(row['state'], 'existing' if mode == 'doctor' else 'validated')
+                self.assertEqual(row['result']['digest'], 'sha256:' + hashlib.sha256(data).hexdigest())
+                self.assertEqual(code, 1 if mode == 'doctor' else 0)
+                self.assertEqual(len(upstream_reads), 0 if mode == 'doctor' else 30)
+                self.assertEqual(github.writes, [])
 
     def test_github_schema_empty_and_changed_flags(self):
         for rows in ([], {}, [None], [{'tag_name':'v14.2.0'}], [self.row('vv14.2.0')],

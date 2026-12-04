@@ -4,6 +4,7 @@
 
 ### Thay đổi
 
+- Người vận hành khám phá version từ cả heading hiện hành và inventory archive chính thức của Google, hợp với GitHub Releases cho publish/doctor/dry-run; version lịch sử như 7.2.0 được xét trên đủ 15 module. Parser từ chối link archive sai host/path/fragment/version hoặc thiếu inventory trước khi xử lý asset; fixture HTML lưu trong suite kiểm đủ 148 version của snapshot, không giới hạn số version live.
 - Người vận hành dùng runbook UPM tại revision đã duyệt để chạy doctor tải dist và đối chiếu checksum đã served; trạng thái Index `COMPLETE` không xác nhận dist cũ còn nguyên vẹn vì Index bỏ qua version đã served.
 - Người vận hành kiểm handoff đủ 15 module với owner duy nhất trong `sources.json` của consumer main trước mọi ghi; thiếu Dynamic Links/Instance ID hoặc sai owner làm preflight lỗi.
 - Người vận hành dùng cache Release/assets theo version cho toàn inventory; producer phân trang một lần và refresh sau create/upload để tiếp tục kiểm uploaded/size/identity/digest.
