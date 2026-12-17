@@ -1,13 +1,15 @@
-## Thay đổi
+<a id="thay-đổi"></a>
+## Changes
 
-Người gửi PR nêu hành vi adapter/producer thay đổi và cách nâng cấp.
+Describe the adapter/producer behavior changes and upgrade steps.
 
-## Kiểm trước khi merge
+<a id="kiểm-trước-khi-merge"></a>
+## Pre-merge checks
 
-- [ ] Người gửi đã đọc CONTRIBUTING/standards tại SHA trong tooling-pin.json; workflow và Python dùng cùng pin.
-- [ ] Adapter liệt kê mọi version/module, bắt schema đổi và phân biệt 404 với quyền/rate/5xx.
-- [ ] Producer giữ bytes/license vendor; archive/name/version/path/budget được kiểm trước write.
-- [ ] Fixture kiểm starter/502, resume, immutable asset, partial nhiều module, provenance và license receipt.
-- [ ] Suite offline và fixture chạy đạt; reviewer có lệnh/log và ranh giới chưa kiểm.
-- [ ] README nêu vai trò, scope, Index optional và runbook; CHANGELOG [Unreleased] có hướng nâng cấp API.
-- [ ] PR không kèm credential hoặc thao tác thay asset đã phục vụ.
+- [ ] Read CONTRIBUTING/standards at the SHA in tooling-pin.json. Workflow and Python use the same pin.
+- [ ] The adapter enumerates every version/module, detects schema changes and distinguishes 404 responses from permission, rate-limit and 5xx errors.
+- [ ] The producer preserves vendor bytes/licenses and validates archive/name/version/path/budget before writing.
+- [ ] Fixtures cover starters/502 responses, resumption, immutable assets, partial failures across modules, provenance and license receipts.
+- [ ] The offline suite and fixtures pass. Reviewers have the commands/logs and explicit unverified limits.
+- [ ] README documents roles, scope, optional Index requests and the runbook. CHANGELOG [Unreleased] includes API upgrade guidance.
+- [ ] The PR contains no credentials or operations that replace served assets.
