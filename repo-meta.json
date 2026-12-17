@@ -2,7 +2,6 @@
   "description": "A maintained source mirror for the RiseOn Firebase integration.",
   "topics": [
     "firebase",
-    "mirror",
     "package",
     "unity",
     "upm"
